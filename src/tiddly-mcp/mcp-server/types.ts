@@ -5,9 +5,9 @@
 import type { z } from 'zod';
 
 /**
- * TiddlyWiki field value type
+ * TiddlyWiki field value type (created and modified are Dates)
  */
-export type TiddlerFieldValue = string | string[] | number | boolean | undefined;
+export type TiddlerFieldValue = string | string[] | number | boolean | Date | undefined;
 
 /**
  * TiddlyWiki interface

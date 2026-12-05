@@ -7,7 +7,7 @@ import { deleteTiddlerTool } from '../delete-tiddler';
 import { listTiddlersTool } from '../list-tiddlers';
 import { readTiddlerTool } from '../read-tiddler';
 import { searchTiddlersTool } from '../search-tiddlers';
-import { writeTiddlerTool } from '../write-tiddler';
+import { toTimestamp, writeTiddlerTool } from '../write-tiddler';
 
 // Mock tiddler data structure
 interface MockTiddlerData {
@@ -245,6 +245,138 @@ describe('TiddlyWiki MCP Tools', () => {
 
       const tiddler = wiki.getTiddler('DefaultType');
       expect(tiddler?.fields.type).toBe('default-content-type');
+    });
+  });
+
+  describe('Write Tiddler Tool - safe updates', () => {
+    const modified = new Date('2026-12-01T10:00:00.000Z');
+
+    function wikiWithExisting() {
+      return new MockWiki([
+        {
+          title: 'Existing',
+          text: 'Old content',
+          tags: ['keep-me'],
+          type: 'text/markdown',
+          source: 'https://example.com',
+          creator: 'original-user',
+          created: modified,
+          modifier: 'original-user',
+          modified,
+        },
+      ]);
+    }
+
+    it('keeps tags, type and other fields that are not passed', async () => {
+      const wiki = wikiWithExisting();
+      const result = await writeTiddlerTool.handler({ title: 'Existing', text: 'New content', username: 'claude' }, wiki);
+
+      expect(result.isError).toBeUndefined();
+      const tiddler = wiki.getTiddler('Existing');
+      expect(tiddler?.fields.text).toBe('New content');
+      expect(tiddler?.fields.tags).toEqual(['keep-me']);
+      expect(tiddler?.fields.type).toBe('text/markdown');
+      expect(tiddler?.fields.source).toBe('https://example.com');
+      expect(tiddler?.fields.creator).toBe('original-user');
+      expect(tiddler?.fields.modifier).toBe('claude');
+    });
+
+    it('removes all tags when passed an empty array', async () => {
+      const wiki = wikiWithExisting();
+      await writeTiddlerTool.handler({ title: 'Existing', text: 'x', tags: [], username: 'claude' }, wiki);
+
+      expect(wiki.getTiddler('Existing')?.fields.tags).toBeUndefined();
+    });
+
+    it('sets and removes other fields', async () => {
+      const wiki = wikiWithExisting();
+      await writeTiddlerTool.handler({ title: 'Existing', text: 'x', fields: { rating: '5', source: '' }, username: 'claude' }, wiki);
+
+      const tiddler = wiki.getTiddler('Existing');
+      expect(tiddler?.fields.rating).toBe('5');
+      expect(tiddler?.fields.source).toBeUndefined();
+      expect(tiddler?.fields.tags).toEqual(['keep-me']);
+    });
+
+    it('rejects reserved field names in fields', async () => {
+      const wiki = wikiWithExisting();
+      const result = await writeTiddlerTool.handler({ title: 'Existing', text: 'x', fields: { modified: '20200101000000000' }, username: 'claude' }, wiki);
+
+      expect(result.isError).toBe(true);
+      expect(wiki.getTiddler('Existing')?.fields.text).toBe('Old content');
+    });
+
+    it('writes when expectedModified matches, in ISO or TiddlyWiki format', async () => {
+      for (const expectedModified of ['2026-12-01T10:00:00.000Z', '20261201100000000']) {
+        const wiki = wikiWithExisting();
+        const result = await writeTiddlerTool.handler({ title: 'Existing', text: 'New content', expectedModified, username: 'claude' }, wiki);
+
+        expect(result.isError).toBeUndefined();
+        expect(wiki.getTiddler('Existing')?.fields.text).toBe('New content');
+      }
+    });
+
+    it('refuses to overwrite a tiddler modified after expectedModified', async () => {
+      const wiki = wikiWithExisting();
+      const result = await writeTiddlerTool.handler(
+        { title: 'Existing', text: 'Stale edit', expectedModified: '2026-11-30T09:00:00.000Z', username: 'claude' },
+        wiki,
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Conflict');
+      expect(result.content[0].text).toContain('original-user');
+      expect(wiki.getTiddler('Existing')?.fields.text).toBe('Old content');
+    });
+
+    it('refuses to recreate a deleted tiddler when expectedModified is given', async () => {
+      const wiki = new MockWiki();
+      const result = await writeTiddlerTool.handler({ title: 'Gone', text: 'x', expectedModified: '2026-12-01T10:00:00.000Z', username: 'claude' }, wiki);
+
+      expect(result.isError).toBe(true);
+      expect(wiki.getTiddler('Gone')).toBeUndefined();
+    });
+
+    it('rejects an invalid expectedModified', async () => {
+      const wiki = wikiWithExisting();
+      const result = await writeTiddlerTool.handler({ title: 'Existing', text: 'x', expectedModified: 'yesterday', username: 'claude' }, wiki);
+
+      expect(result.isError).toBe(true);
+      expect(wiki.getTiddler('Existing')?.fields.text).toBe('Old content');
+    });
+
+    it('returns a modified value that a second session can detect as a conflict', async () => {
+      const wiki = wikiWithExisting();
+      const readModified = '2026-12-01T10:00:00.000Z';
+
+      // Two sessions read the same version, then both write
+      const first = await writeTiddlerTool.handler({ title: 'Existing', text: 'First edit', expectedModified: readModified, username: 'session-a' }, wiki);
+      const second = await writeTiddlerTool.handler({ title: 'Existing', text: 'Second edit', expectedModified: readModified, username: 'session-b' }, wiki);
+
+      expect(first.isError).toBeUndefined();
+      expect(second.isError).toBe(true);
+      expect(wiki.getTiddler('Existing')?.fields.text).toBe('First edit');
+
+      // Using the modified value returned by the first write succeeds
+      const { modified: firstModified } = parseToolResponse(first.content[0].text) as { modified: string };
+      const retry = await writeTiddlerTool.handler({ title: 'Existing', text: 'First edit\nSecond edit', expectedModified: firstModified, username: 'session-b' }, wiki);
+      expect(retry.isError).toBeUndefined();
+    });
+  });
+
+  describe('toTimestamp', () => {
+    it('parses Dates, ISO strings and TiddlyWiki dates', () => {
+      const expected = Date.UTC(2026, 11, 1, 10, 0, 0, 123);
+      expect(toTimestamp(new Date(expected))).toBe(expected);
+      expect(toTimestamp('2026-12-01T10:00:00.123Z')).toBe(expected);
+      expect(toTimestamp('20261201100000123')).toBe(expected);
+      expect(toTimestamp('20261201100000')).toBe(Date.UTC(2026, 11, 1, 10, 0, 0));
+    });
+
+    it('returns undefined for invalid values', () => {
+      expect(toTimestamp('not a date')).toBeUndefined();
+      expect(toTimestamp(undefined)).toBeUndefined();
+      expect(toTimestamp(42)).toBeUndefined();
     });
   });
 
