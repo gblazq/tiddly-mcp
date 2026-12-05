@@ -135,42 +135,85 @@ async function webResponseToNodeResponse(webResponse: Response, nodeResponse: ht
 /* eslint-enable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unnecessary-condition */
 
 /**
- * Create and start HTTP server with Web Standard Streamable HTTP transport
- * Maintains separate transport instances per session for multi-client support
+ * Default time after which a session with no requests is closed.
+ * Clients that come back with an expired session ID get a 404 and reinitialize.
+ */
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
+
+/**
+ * Options for createHTTPServer
+ */
+export interface HTTPServerOptions {
+  /** Close sessions that have received no requests for this long. 0 disables idle cleanup. */
+  sessionIdleTimeoutMs?: number;
+}
+
+/**
+ * State kept for each MCP session
+ */
+interface Session {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  server: Server;
+  transport: MCPTransport;
+  lastActivity: number;
+}
+
+/**
+ * Create and start HTTP server with Web Standard Streamable HTTP transport.
+ *
+ * Every session gets its own MCP Server instance from createSessionServer.
+ * A Server can only be connected to one transport at a time: connecting a
+ * shared Server to each new session's transport makes it send responses for
+ * older sessions through the newest transport, so those requests never get a
+ * response.
  */
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-return, @typescript-eslint/await-thenable, @typescript-eslint/restrict-plus-operands, unicorn/prevent-abbreviations, @typescript-eslint/no-deprecated */
 export function createHTTPServer(
-  mcpServer: Server,
+  createSessionServer: () => Server,
   config: MCPConfig,
+  options: HTTPServerOptions = {},
 ): http.Server {
-  // Map to store transport instances by session ID
-  const transports = new Map<string, MCPTransport>();
+  const sessionIdleTimeoutMs = options.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+
+  // Map of session ID to its server and transport
+  const sessions = new Map<string, Session>();
 
   /**
-   * Get an existing transport for the given session ID
+   * Close a session and its MCP server. Safe to call more than once.
    */
-  function getTransport(sessionId: string): MCPTransport {
-    const transport = transports.get(sessionId);
-    if (!transport) {
-      throw new Error(`No transport found for session: ${sessionId}`);
+  async function closeSession(sessionId: string, reason: string): Promise<void> {
+    const session = sessions.get(sessionId);
+    if (!session) {
+      return;
     }
-    return transport;
+    // Remove first so the server's onclose callback doesn't re-enter
+    sessions.delete(sessionId);
+    console.log(`[MCP] Closing session ${sessionId} (${reason})`);
+    try {
+      await session.server.close();
+    } catch (error) {
+      console.error(`[MCP] Error closing session ${sessionId}:`, error);
+    }
   }
 
   /**
-   * Clean up transport for a session
+   * Create a new session server and transport for an initialization request
    */
-  function closeTransport(sessionId: string): void {
-    const transport = transports.get(sessionId);
-    if (transport) {
-      console.log(`[MCP] Closing transport for session: ${sessionId}`);
-      try {
-        transport.close();
-      } catch (error) {
-        console.error(`[MCP] Error closing transport for session ${sessionId}:`, error);
+  async function createSession(): Promise<Session> {
+    const sessionServer = createSessionServer();
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: () => nodeCrypto.randomUUID(),
+      // Called when the client ends the session with an HTTP DELETE
+      onsessionclosed: (sessionId: string) => closeSession(sessionId, 'closed by client'),
+    });
+    await sessionServer.connect(transport);
+    // Called whenever the transport closes, for whatever reason
+    sessionServer.onclose = () => {
+      if (transport.sessionId) {
+        sessions.delete(transport.sessionId);
       }
-      transports.delete(sessionId);
-    }
+    };
+    return { server: sessionServer, transport, lastActivity: Date.now() };
   }
 
   const server = http.createServer(async (request, res) => {
@@ -186,7 +229,7 @@ export function createHTTPServer(
 
     if (isAllowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, MCP-Session-ID');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Expose-Headers', 'MCP-Session-ID');
@@ -203,7 +246,7 @@ export function createHTTPServer(
     if (pathname === '/mcp') {
       try {
         // Extract session ID from header
-        const sessionId = request.headers['mcp-session-id'] as string;
+        const sessionId = request.headers['mcp-session-id'] as string | undefined;
 
         // Read request body if POST
         let body = '';
@@ -222,38 +265,40 @@ export function createHTTPServer(
         // Convert to Web Standard Request
         const webRequest = await nodeRequestToWebRequest(request, body || undefined);
 
-        let transport;
-        let webResponse;
-
         if (sessionId) {
-          // Use existing transport for this session
-          transport = getTransport(sessionId);
-          webResponse = await transport.handleRequest(webRequest);
-        } else {
-          // No session ID - this should be a new initialization request
-          // Create a new transport that will generate its own session ID
-          transport = new WebStandardStreamableHTTPServerTransport({
-            sessionIdGenerator: () => nodeCrypto.randomUUID(),
-          });
-
-          // Connect transport to MCP server
-          await mcpServer.connect(transport);
-
-          // Handle the request
-          webResponse = await transport.handleRequest(webRequest);
-
-          // Extract the session ID that the transport generated and stored
-          // The transport stores it internally and returns it in response headers
-          const responseSessionId = webResponse.headers.get('mcp-session-id');
-          if (responseSessionId) {
-            // Store this transport for future requests with this session ID
-            transports.set(responseSessionId, transport);
-            console.log(`[MCP] Created new session: ${responseSessionId}`);
+          const session = sessions.get(sessionId);
+          if (!session) {
+            // Unknown or expired session. Per the MCP spec, 404 tells the
+            // client to start a new session with an initialize request.
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              error: { code: -32_001, message: 'Session not found' },
+              id: null,
+            }));
+            return;
           }
+          session.lastActivity = Date.now();
+          const webResponse = await session.transport.handleRequest(webRequest);
+          await webResponseToNodeResponse(webResponse, res);
+          return;
         }
 
-        // Convert Web Standard Response back to Node.js response
-        await webResponseToNodeResponse(webResponse, res);
+        // No session ID - this should be a new initialization request
+        const session = await createSession();
+        const webResponse = await session.transport.handleRequest(webRequest);
+
+        // The transport returns the session ID it generated in the response headers
+        const newSessionId = webResponse.headers.get('mcp-session-id');
+        if (newSessionId) {
+          sessions.set(newSessionId, session);
+          console.log(`[MCP] Created new session: ${newSessionId}`);
+          await webResponseToNodeResponse(webResponse, res);
+        } else {
+          // Not a valid initialization request: send the error and discard the session
+          await webResponseToNodeResponse(webResponse, res);
+          await session.server.close();
+        }
       } catch (error) {
         console.error('[MCP] Error handling request:', error);
         if (!res.headersSent) {
@@ -270,7 +315,7 @@ export function createHTTPServer(
       res.end(JSON.stringify({
         status: 'ok',
         service: 'tiddlywiki-mcp',
-        activeSessions: transports.size,
+        activeSessions: sessions.size,
       }));
       return;
     }
@@ -286,6 +331,21 @@ export function createHTTPServer(
     res.end('Not Found. Available endpoints: /mcp, /health');
   });
 
+  // Periodically close sessions that have been idle for too long
+  let idleTimer: ReturnType<typeof setInterval> | undefined;
+  if (sessionIdleTimeoutMs > 0) {
+    idleTimer = setInterval(() => {
+      const now = Date.now();
+      sessions.forEach((session, sessionId) => {
+        if (now - session.lastActivity > sessionIdleTimeoutMs) {
+          void closeSession(sessionId, 'idle');
+        }
+      });
+    }, Math.min(sessionIdleTimeoutMs, 60_000));
+    // Don't keep the process alive just for this timer
+    idleTimer.unref();
+  }
+
   server.listen(config.port, () => {
     console.log(`[MCP] TiddlyWiki MCP Server started on port ${config.port}`);
     console.log(`[MCP] Streamable HTTP endpoint: http://localhost:${config.port}/mcp`);
@@ -296,12 +356,15 @@ export function createHTTPServer(
     console.error('[MCP] HTTP Server error:', error);
   });
 
-  // Clean up all transports on server close
+  // Clean up all sessions on server close
   server.on('close', () => {
-    console.log('[MCP] Server closing, cleaning up all transports');
-    transports.forEach((_, sessionId) => {
-      closeTransport(sessionId);
-    });
+    console.log('[MCP] Server closing, cleaning up all sessions');
+    if (idleTimer) {
+      clearInterval(idleTimer);
+    }
+    for (const sessionId of [...sessions.keys()]) {
+      void closeSession(sessionId, 'server closing');
+    }
   });
 
   return server;

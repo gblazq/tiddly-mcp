@@ -67,15 +67,12 @@ function startup(): void {
     // Get wiki instance (cast to our Wiki type)
     const wiki = $tw.wiki as unknown as Wiki;
 
-    // Create MCP server
-    const mcpServer = createMCPServer(wiki, config);
-
-    // Create and start HTTP server
-    const httpServer = createHTTPServer(mcpServer, config);
+    // Create and start HTTP server. Each MCP session gets its own MCP server
+    // instance, because one instance can only serve one transport at a time.
+    const httpServer = createHTTPServer(() => createMCPServer(wiki, config), config);
 
     // Store server instance for cleanup
     $tw.mcpServer = {
-      mcp: mcpServer,
       http: httpServer,
     };
 
@@ -108,7 +105,6 @@ declare global {
       getTiddlerText: (title: string, defaultText?: string) => string;
     };
     mcpServer?: {
-      mcp: unknown;
       http: unknown;
     };
   };
